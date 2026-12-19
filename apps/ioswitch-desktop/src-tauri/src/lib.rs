@@ -1,4 +1,5 @@
 pub mod app;
+mod badge;
 pub mod network;
 pub mod proxies;
 mod tray;
