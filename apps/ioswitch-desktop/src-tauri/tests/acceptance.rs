@@ -3655,7 +3655,7 @@ fn windows_terminal_shell_is_managed() {
             console: true,
         };
         let pid = manager
-            .launch_terminal(&app, kind, Some(&host))
+            .launch_terminal(&app, kind, Some(&host), Some("US01"))
             .unwrap_or_else(|error| panic!("{name} 没有打开：{error}"));
         assert!(alive(pid), "{name} 已退出");
         let mut system = System::new();

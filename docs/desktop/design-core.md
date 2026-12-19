@@ -9,6 +9,7 @@
 - 启动终端时写入 `http_proxy`、`https_proxy`、`no_proxy` 和 `NODE_USE_ENV_PROXY=1`，清除 `all_proxy`、`ftp_proxy` 和 npm 的代理变量，其他环境变量照常继承。子进程继承同一份环境。
 - 终端和它派生的进程放进 Windows 作业对象，停止档案时一起结束；ioswitch 被强制结束时，由 Windows 结束作业里的进程。
 - Windows Terminal 这类程序打开的终端不是 ioswitch 的子进程，拿不到它给的环境变量。终端启动后自己设好代理变量，PowerShell 和 Git Bash 把进程号写进档案目录，Cmd 在命令行里留下记号，ioswitch 据此接管。
+- 受管终端的标识只在启动参数和启动脚本里加，不改 Windows Terminal 和各 shell 的全局配置。Windows Terminal 用 `--title` 设标签页标题，并禁止 shell 改写。PowerShell 读完用户配置后把原来的 `prompt` 函数包一层，主题设的提示符照样显示；Cmd 用 `prompt` 命令；Git Bash 改 `PS1` 中输入命令的那一行。
 - 代理入口只监听本机，没有密码，本机其他程序知道端口也能用。
 - `no_proxy` 放行 `localhost` 和 `127.0.0.1`，命令行工具访问时通常不经过内核，所以规则里对本机端口的拒绝只管经过内核的请求。
 - 不读代理环境变量的程序会自行联网。工具自己的代理配置（如 Git 的 `http.proxy`）可能盖过环境变量，ioswitch 不修改它。

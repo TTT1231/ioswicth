@@ -524,18 +524,19 @@ impl Manager {
     }
 
     /// 打开终端。给了 `host` 就在用户选的终端程序里打开，否则用系统的控制台窗口。
-    /// 隐藏窗口的测试总是用控制台窗口
+    /// 隐藏窗口的测试总是用控制台窗口。`badge` 加在提示符前面，表明这是受管终端
     pub fn launch_terminal(
         &self,
         app: &App,
         shell: Shell,
         host: Option<&Host>,
+        badge: Option<&str>,
     ) -> Result<u32, Error> {
         let _flow = lock(&self.0.flow);
         match host.filter(|_| !self.0.settings.hide_console) {
-            Some(host) => self.0.launch_in_host(app, shell, host),
+            Some(host) => self.0.launch_in_host(app, shell, host, badge),
             None => {
-                let app = self.0.console_shell(app, shell)?;
+                let app = self.0.console_shell(app, shell, badge)?;
                 self.0.launch(&app)
             }
         }
@@ -1315,7 +1316,13 @@ impl Shared {
     /// 不是 ioswitch 的子进程，也拿不到 ioswitch 给的环境变量。所以由 PowerShell
     /// 启动后自己设好代理变量，再把 PID 写进档案目录，ioswitch 核对后接管，
     /// 停止档案时照样一起结束。
-    fn launch_in_host(&self, app: &App, shell: Shell, host: &Host) -> Result<u32, Error> {
+    fn launch_in_host(
+        &self,
+        app: &App,
+        shell: Shell,
+        host: &Host,
+        badge: Option<&str>,
+    ) -> Result<u32, Error> {
         let (endpoint, dir) = self.session_place()?;
         let failed = |message: String| Error::App(format!("{}：{message}", app.name));
         let token = random_secret();
@@ -1332,15 +1339,21 @@ impl Shared {
         let marker = format!("ioswitch-{token}");
         match shell {
             Shell::PowerShell => {
-                let script = powershell_script(endpoint, cwd, Some((&report, &cancel)));
+                let mut script = powershell_script(endpoint, cwd, Some((&report, &cancel)));
+                script.push_str(&powershell_prompt(badge));
                 command_line.extend(["-EncodedCommand".into(), encode_command(&script).into()]);
             }
             Shell::Cmd => {
-                command_line.extend(["/k".into(), cmd_script(endpoint, cwd, &marker).into()]);
+                let mut script = cmd_script(endpoint, cwd, &marker);
+                if let Some(badge) = badge {
+                    script = format!("{script}& {}", cmd_prompt(badge));
+                }
+                command_line.extend(["/k".into(), script.into()]);
             }
             Shell::Bash => {
                 let rc = dir.join(format!("terminal-{token}.sh"));
-                let script = bash_script(endpoint, cwd, &rc, Some((&report, &cancel)));
+                let script =
+                    bash_script(endpoint, cwd, &rc, Some((&report, &cancel))) + &bash_prompt(badge);
                 fs::write(&rc, script).map_err(|error| failed(error.to_string()))?;
                 command_line.extend(["--rcfile".into(), unix_path(&rc).into(), "-i".into()]);
             }
@@ -1414,7 +1427,7 @@ impl Shared {
 
     /// 在控制台窗口里打开时，代理变量由 ioswitch 直接给，只需补上显示版本。
     /// 验收自带命令，不再加
-    fn console_shell(&self, app: &App, shell: Shell) -> Result<App, Error> {
+    fn console_shell(&self, app: &App, shell: Shell, badge: Option<&str>) -> Result<App, Error> {
         let mut app = app.clone();
         let scripted = |flags: &[&str]| {
             app.args
@@ -1425,19 +1438,27 @@ impl Shared {
             Shell::PowerShell
                 if !scripted(&["-command", "-c", "-encodedcommand", "-file", "-f"]) =>
             {
+                let script = format!("{POWERSHELL_BANNER}{}", powershell_prompt(badge));
                 app.args
-                    .extend(["-EncodedCommand".into(), encode_command(POWERSHELL_BANNER)]);
+                    .extend(["-EncodedCommand".into(), encode_command(&script)]);
             }
             Shell::Bash if !scripted(&["-c"]) => {
                 let (endpoint, dir) = self.session_place()?;
                 let token = random_secret();
                 let rc = dir.join(format!("terminal-{}.sh", token.get(..16).unwrap_or("rc")));
-                fs::write(&rc, bash_script(endpoint, app.cwd.as_deref(), &rc, None))
+                let script =
+                    bash_script(endpoint, app.cwd.as_deref(), &rc, None) + &bash_prompt(badge);
+                fs::write(&rc, script)
                     .map_err(|error| Error::App(format!("{}：{error}", app.name)))?;
                 app.args
                     .extend(["--rcfile".into(), unix_path(&rc), "-i".into()]);
             }
             // cmd 在控制台窗口里自己会显示版本
+            Shell::Cmd if !scripted(&["/c", "/k"]) => {
+                if let Some(badge) = badge {
+                    app.args.extend(["/k".into(), cmd_prompt(badge)]);
+                }
+            }
             _ => {}
         }
         Ok(app)
@@ -1476,6 +1497,38 @@ fn powershell_script(at: Endpoint, cwd: Option<&Path>, report: Option<(&Path, &P
     }
     script.push_str(POWERSHELL_BANNER);
     script
+}
+
+/// 在原来的提示符前面加上标识。用户自己的配置文件先读完，主题设的提示符也照样包进去
+fn powershell_prompt(badge: Option<&str>) -> String {
+    badge.map_or_else(String::new, |badge| {
+        format!(
+            "$global:IoswitchPrompt = $function:prompt\n\
+             function global:prompt {{ '{} ' + (& $global:IoswitchPrompt) }}\n",
+            badge.replace('\'', "''")
+        )
+    })
+}
+
+/// 接在 cmd 的 `/k` 命令后面。标识里只有字母和数字，不用转义
+fn cmd_prompt(badge: &str) -> String {
+    format!("prompt {badge} $P$G")
+}
+
+/// Git Bash 的提示符分两行，标识加在输入命令的那一行
+fn bash_prompt(badge: Option<&str>) -> String {
+    badge.map_or_else(String::new, |badge| {
+        format!(
+            "__ioswitch_badge='{}'\n\
+             __ioswitch_nl='\\n'\n\
+             case \"$PS1\" in\n\
+             *\"$__ioswitch_nl\"*) PS1=\"${{PS1%\"$__ioswitch_nl\"*}}$__ioswitch_nl$__ioswitch_badge ${{PS1##*\"$__ioswitch_nl\"}}\" ;;\n\
+             *) PS1=\"$__ioswitch_badge $PS1\" ;;\n\
+             esac\n\
+             unset __ioswitch_badge __ioswitch_nl\n",
+            badge.replace('\'', "'\\''")
+        )
+    })
 }
 
 /// 代理变量的全部写法。PowerShell 和 cmd 的变量名不分大小写，bash 要分别清掉
@@ -2265,8 +2318,9 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::{
-        Endpoint, Host, bash_script, canonical_proxy_type, cmd_script, encode_command,
-        percent_encode, powershell_script, unix_path, write_provider_log,
+        Endpoint, Host, bash_prompt, bash_script, canonical_proxy_type, cmd_prompt, cmd_script,
+        encode_command, percent_encode, powershell_prompt, powershell_script, unix_path,
+        write_provider_log,
     };
 
     #[test]
@@ -2285,6 +2339,64 @@ mod tests {
         assert!(script.contains("& set http_proxy=http://127.0.0.1:7890& "));
         assert!(script.ends_with(r"& cd /d C:\Users\A B& ver& rem ioswitch-x"));
         assert!(!script.contains('"'));
+    }
+
+    /// 三种 shell 的提示符前面都加上标识。Git Bash 两行的提示符加在输入命令的那一行
+    #[test]
+    fn startup_scripts_add_badge_to_prompt() {
+        use std::process::{Command, Stdio};
+
+        let run = |mut command: Command, input: &str| {
+            use std::io::Write as _;
+            let mut child = command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(input.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            String::from_utf8_lossy(&output.stdout).into_owned()
+                + &String::from_utf8_lossy(&output.stderr)
+        };
+        let pwsh = crate::app::powershell()
+            .expect("需要 PowerShell 7")
+            .to_owned();
+        let mut command = Command::new(&pwsh);
+        let script = format!(
+            "function global:prompt {{ 'PS> ' }}\n{}Write-Output (prompt)\n",
+            powershell_prompt(Some("US01"))
+        );
+        command.args(["-NoProfile", "-NonInteractive", "-EncodedCommand"]);
+        command.arg(encode_command(&script));
+        assert!(run(command, "").contains("US01 PS> "));
+
+        let mut command = Command::new(std::env::var_os("ComSpec").unwrap());
+        command.args(["/d", "/k"]).arg(cmd_prompt("io01"));
+        let text = run(command, "exit\r\n");
+        assert!(
+            text.lines()
+                .any(|line| line.starts_with("io01 ") && line.contains(">exit")),
+            "{text}"
+        );
+
+        let dir = std::env::temp_dir().join(format!("ioswitch-badge-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let rc = dir.join("prompt.sh");
+        for (ps1, shown) in [(r"\u@\h\n$ ", r"\u@\h\nio01 $ "), ("$ ", "io01 $ ")] {
+            let script = format!("PS1='{ps1}'\n{}", bash_prompt(Some("io01")));
+            std::fs::write(&rc, script).unwrap();
+            let mut command = Command::new(crate::app::git_bash().expect("需要 Git Bash"));
+            command.arg("--rcfile").arg(unix_path(&rc)).arg("-i");
+            let text = run(command, "printf '[%s]' \"$PS1\"\nexit\n");
+            assert!(text.contains(&format!("[{shown}]")), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 三种 shell 各跑一次自己真实的启动脚本，再用同一个子程序（cmd 的 `set` 和 `cd`）

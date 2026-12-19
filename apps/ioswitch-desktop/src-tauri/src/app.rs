@@ -22,6 +22,7 @@ use tauri_plugin_dialog::DialogExt;
 use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
 use crate::{
+    badge,
     network::{
         self, App, Host, Manager, Profile, Settings, State as NetworkState, Status, clash, latency,
     },
@@ -600,7 +601,11 @@ impl Core {
 
     /// 按设置打开终端
     fn launch_shell(&self, shell: ShellId, target: &AppTarget) -> Result<u32, String> {
-        let choice = lock(&self.inner).saved.shell(shell).clone();
+        let (choice, node) = {
+            let inner = lock(&self.inner);
+            let node = inner.active.as_ref().map(|line| line.node.clone());
+            (inner.saved.shell(shell).clone(), node)
+        };
         let mut app = target.app.clone().unwrap_or_else(|| App {
             name: target.name.into(),
             program: PathBuf::new(),
@@ -620,7 +625,7 @@ impl Core {
                     .windows_terminal
                     .clone()
                     .ok_or("没有找到 Windows Terminal，请在设置里换一种窗口")?,
-                args: terminal_args(shell, &app.program),
+                args: terminal_args(shell, &app.program, node.as_deref()),
             }),
             Window::Custom => {
                 let program = choice.terminal.clone().ok_or("先在设置里选择终端程序")?;
@@ -636,7 +641,12 @@ impl Core {
             app.cwd = std::env::var_os("USERPROFILE").map(PathBuf::from);
         }
         self.manager
-            .launch_terminal(&app, shell.kind(), host.as_ref())
+            .launch_terminal(
+                &app,
+                shell.kind(),
+                host.as_ref(),
+                node.as_deref().map(badge::prompt).as_deref(),
+            )
             .map_err(|error| error.to_string())
     }
 
@@ -1090,8 +1100,9 @@ fn split_args(text: &str) -> Vec<String> {
 }
 
 /// Windows Terminal 的参数。带上它自带的配置，标签页才有对应的图标和配色；
-/// 用户删掉了这个配置时 Windows Terminal 会改用默认配置，照样能打开
-fn terminal_args(shell: ShellId, program: &Path) -> Vec<String> {
+/// 用户删掉了这个配置时 Windows Terminal 会改用默认配置，照样能打开。
+/// 受管终端的标签页标题带上节点名，和自己新开的标签页区分开
+fn terminal_args(shell: ShellId, program: &Path, node: Option<&str>) -> Vec<String> {
     let name = program
         .file_name()
         .map(|name| name.to_string_lossy().to_lowercase());
@@ -1105,6 +1116,10 @@ fn terminal_args(shell: ShellId, program: &Path) -> Vec<String> {
         (ShellId::GitBash, Some("bash.exe")) => Some("{2ece5bfe-50ed-5f3a-ab87-5cd4baafed2b}"),
         _ => None,
     };
+    let title = match node.map(badge::title).filter(|node| !node.is_empty()) {
+        Some(node) => format!("{} {node}", shell.title()),
+        None => shell.title().into(),
+    };
     let mut args = vec!["-w", "new"];
     if let Some(profile) = profile {
         args.extend(["-p", profile]);
@@ -1112,7 +1127,7 @@ fn terminal_args(shell: ShellId, program: &Path) -> Vec<String> {
     // shell 的提示符会改写标题，例如 Git Bash 改成当前目录，固定用终端名
     args.extend([
         "--title",
-        shell.title(),
+        &title,
         "--suppressApplicationTitle",
         "--",
         Host::COMMAND,
@@ -1343,14 +1358,28 @@ mod tests {
 
     #[test]
     fn windows_terminal_uses_its_own_profiles() {
-        let args = terminal_args(ShellId::Powershell, Path::new(r"C:\Apps\PWSH.EXE"));
+        let args = terminal_args(ShellId::Powershell, Path::new(r"C:\Apps\PWSH.EXE"), None);
         assert_eq!(args[2..4], ["-p", "{574e775e-4f2a-5b96-ac1e-a2962a402336}"]);
         assert_eq!(args.last().map(String::as_str), Some("{command}"));
-        let args = terminal_args(ShellId::Cmd, Path::new(r"C:\Windows\System32\cmd.exe"));
+        let args = terminal_args(
+            ShellId::Cmd,
+            Path::new(r"C:\Windows\System32\cmd.exe"),
+            None,
+        );
         assert_eq!(args[2..4], ["-p", "{0caa0dad-35be-5f56-a8ff-afceeeaa6101}"]);
         assert!(args.contains(&"Cmd".into()));
-        let args = terminal_args(ShellId::Powershell, Path::new("nu.exe"));
+        let args = terminal_args(ShellId::Powershell, Path::new("nu.exe"), None);
         assert!(!args.contains(&"-p".into()));
+    }
+
+    #[test]
+    fn windows_terminal_tab_shows_node() {
+        let args = terminal_args(
+            ShellId::Powershell,
+            Path::new("pwsh.exe"),
+            Some("🇺🇸 美国01"),
+        );
+        assert!(args.contains(&"PowerShell 美国01".into()));
     }
 
     #[test]
